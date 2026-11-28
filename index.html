@@ -1,0 +1,424 @@
+<!doctype html><html><head><meta charset=utf8><meta name=viewport content="width=device-width,initial-scale=1"><style>:root{color-scheme:light}body{margin:0;padding:0;font:14px -apple-system,BlinkMacSystemFont,sans-serif;background:#fff;color:#000}img{max-width:100%}[hidden]:not([hidden=until-found i]){display:none!important}</style></head><body>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ZIP → CRX Packer</title>
+<style>
+  :root {
+    --bg:#fff; --fg:#1b1b1f; --mut:#62656f;
+    --card:#f3f4f7; --acc:#2557d6; --acc-fg:#fff;
+    --border:#d0d3db;
+  }
+  @media (prefers-color-scheme:dark) {
+    :root {
+      --bg:#16171a; --fg:#ececf0; --mut:#9a9da8;
+      --card:#23252b; --acc:#6b93ff; --acc-fg:#0d1220;
+      --border:#3a3d47;
+    }
+  }
+  * { box-sizing:border-box; margin:0; padding:0; }
+  body {
+    background:var(--bg); color:var(--fg);
+    font:16px/1.5 system-ui,-apple-system,Roboto,sans-serif;
+    max-width:600px; margin:0 auto; padding:20px 16px 48px;
+  }
+  h1 { font-size:1.25rem; margin:8px 0 4px; }
+  .sub { font-size:.85rem; color:var(--mut); margin-bottom:18px; }
+  .card { background:var(--card); border-radius:14px; padding:16px; margin:14px 0; }
+  .btn {
+    display:block; width:100%; padding:13px 16px; border:0; border-radius:10px;
+    background:var(--acc); color:var(--acc-fg);
+    font:600 1rem system-ui,sans-serif; text-align:center; text-decoration:none; cursor:pointer;
+  }
+  .btn:disabled { opacity:.5; cursor:default; }
+  .pick { background:transparent; color:var(--acc); border:2px solid var(--acc); }
+  input[type=file] { display:none; }
+  .fname { font-size:.85rem; color:var(--mut); margin-top:8px; }
+
+  /* ── format toggle ── */
+  .seg { display:flex; gap:8px; margin:14px 0 0; }
+  .seg input[type=radio] { position:absolute; opacity:0; width:0; height:0; }
+  .seg label {
+    flex:1; display:flex; flex-direction:column; align-items:center;
+    padding:9px 8px; border:2px solid var(--border); border-radius:10px;
+    cursor:pointer; transition:border-color .15s, background .15s;
+  }
+  .seg label .seg-title { font-weight:600; font-size:.9rem; }
+  .seg label .seg-sub   { font-size:.75rem; color:var(--mut); margin-top:1px; }
+  .seg input[type=radio]:checked + label {
+    border-color:var(--acc);
+    background:rgba(37,87,214,.08);
+  }
+  @media (prefers-color-scheme:dark) {
+    .seg input[type=radio]:checked + label { background:rgba(107,147,255,.12); }
+  }
+
+  pre#log {
+    white-space:pre-wrap; word-break:break-all;
+    font:.82rem/1.45 ui-monospace,Menlo,Consolas,monospace; min-height:1.4em;
+  }
+  #results .card { padding:12px 16px; }
+  #results .btn  { margin-bottom:6px; }
+  .note { font-size:.82rem; color:var(--mut); margin-top:4px; }
+  .sep  { border:0; border-top:1px solid var(--border); margin:12px 0; }
+  .link-btn {
+    display:block; background:none; border:0; color:var(--acc);
+    font:.85rem system-ui,sans-serif; text-align:left;
+    text-decoration:underline; padding:5px 0; cursor:pointer; width:100%;
+  }
+  #keynote { font-size:.82rem; color:var(--mut); margin-bottom:10px; min-height:1.2em; }
+</style>
+</head>
+<body>
+
+<h1>ZIP &rarr; CRX Packer</h1>
+<p class="sub">Packs any .zip into a signed CRX file. Runs entirely in this page — no upload, no server, no network.</p>
+
+<div class="card">
+  <label class="btn pick" for="zipfile">Choose .zip file</label>
+  <input type="file" id="zipfile" accept=".zip,application/zip">
+  <p class="fname" id="fname">No file chosen</p>
+
+  <!-- format toggle -->
+  <div class="seg">
+    <input type="radio" name="fmt" id="fmt3" value="3" checked>
+    <label for="fmt3">
+      <span class="seg-title">CRX3</span>
+      <span class="seg-sub">Chrome 75+ &nbsp;·&nbsp; SHA-256</span>
+    </label>
+    <input type="radio" name="fmt" id="fmt2" value="2">
+    <label for="fmt2">
+      <span class="seg-title">CRX2</span>
+      <span class="seg-sub">Chrome 44+ &nbsp;·&nbsp; SHA-1 &nbsp;·&nbsp; legacy</span>
+    </label>
+  </div>
+
+  <p style="margin-top:14px">
+    <button class="btn" id="go">Pack to CRX</button>
+  </p>
+</div>
+
+<div class="card"><pre id="log">Ready.</pre></div>
+<div id="results"></div>
+
+<div class="card">
+  <p id="keynote"></p>
+  <hr class="sep">
+  <button class="link-btn" id="btn-export">&#8595; Download signing key (backup)</button>
+  <button class="link-btn" id="btn-import">&#8593; Restore signing key from backup</button>
+  <button class="link-btn" id="btn-forget">&#10005; Forget saved signing key</button>
+  <input type="file" id="importfile" accept=".json,application/json">
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  /* ── helpers ──────────────────────────────────────────────────── */
+
+  function concat() {
+    var arrays = Array.prototype.slice.call(arguments);
+    var len = arrays.reduce(function (s, a) { return s + a.length; }, 0);
+    var out = new Uint8Array(len), pos = 0;
+    arrays.forEach(function (a) { out.set(a, pos); pos += a.length; });
+    return out;
+  }
+
+  function u32le(n) {
+    var b = new Uint8Array(4);
+    b[0] = n & 0xff; b[1] = (n >>> 8) & 0xff;
+    b[2] = (n >>> 16) & 0xff; b[3] = (n >>> 24) & 0xff;
+    return b;
+  }
+
+  /* ── minimal protobuf encoder (wire-type 2 only) ──────────────── */
+
+  function pbVarint(n) {
+    var bytes = [];
+    do {
+      var b = n & 0x7f;
+      n >>>= 7;
+      if (n) b |= 0x80;
+      bytes.push(b);
+    } while (n);
+    return new Uint8Array(bytes);
+  }
+
+  function pbField(fieldNum, data) {
+    return concat(pbVarint((fieldNum << 3) | 2), pbVarint(data.length), data);
+  }
+
+  /* ── CRX3 builder ─────────────────────────────────────────────── */
+  /*
+   * Layout:  "Cr24" | u32le(3) | u32le(headerLen) | header (protobuf) | zip
+   *
+   * CrxFileHeader  { sha256_with_rsa[2]: Proof, signed_header_data[10000]: SignedData }
+   * Proof          { public_key[1]: spki, signature[2]: sig }
+   * SignedData     { crx_id[1]: SHA-256(spki)[0..15] }
+   *
+   * toSign = "CRX3 SignedData\x00" | u32le(signedData.len) | signedData | zip
+   * sig    = RSA-PKCS1-v1_5 / SHA-256 of toSign
+   */
+  async function buildCrx3(zipBytes, privateKey, spkiDer) {
+    var crxId     = new Uint8Array(await crypto.subtle.digest('SHA-256', spkiDer)).slice(0, 16);
+    var signedData = pbField(1, crxId);
+    var prefix    = new TextEncoder().encode('CRX3 SignedData\x00');
+    var toSign    = concat(prefix, u32le(signedData.length), signedData, zipBytes);
+    var sig       = new Uint8Array(await crypto.subtle.sign({ name: 'RSASSA-PKCS1-v1_5' }, privateKey, toSign));
+    var proof     = concat(pbField(1, spkiDer), pbField(2, sig));
+    var header    = concat(pbField(2, proof), pbField(10000, signedData));
+    return concat(
+      new Uint8Array([0x43, 0x72, 0x32, 0x34]),  /* "Cr24" */
+      u32le(3), u32le(header.length), header, zipBytes
+    );
+  }
+
+  /* ── CRX2 builder ─────────────────────────────────────────────── */
+  /*
+   * Layout:  "Cr24" | u32le(2) | u32le(pubKeyLen) | u32le(sigLen) | pubKey | sig | zip
+   *
+   * sig = RSA-PKCS1-v1_5 / SHA-1 of the raw zip bytes
+   */
+  async function buildCrx2(zipBytes, privateKeySHA1, spkiDer) {
+    var sig = new Uint8Array(await crypto.subtle.sign({ name: 'RSASSA-PKCS1-v1_5' }, privateKeySHA1, zipBytes));
+    return concat(
+      new Uint8Array([0x43, 0x72, 0x32, 0x34]),  /* "Cr24" */
+      u32le(2), u32le(spkiDer.length), u32le(sig.length),
+      spkiDer, sig, zipBytes
+    );
+  }
+
+  /* ── key management ───────────────────────────────────────────── */
+
+  var LS = 'crx_packer_key_v1';
+
+  /* Generate a new RSA-2048 key pair (SHA-256 keyed; reusable for CRX2 via re-import). */
+  async function generateKey() {
+    var kp = await crypto.subtle.generateKey(
+      { name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048,
+        publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },
+      true, ['sign']
+    );
+    return await _parts(kp.privateKey, kp.publicKey);
+  }
+
+  async function _parts(privateKey, publicKey) {
+    var jwk  = await crypto.subtle.exportKey('jwk', privateKey);
+    var spki = new Uint8Array(await crypto.subtle.exportKey('spki', publicKey));
+    return { privateKey: privateKey, spki: spki, jwk: jwk };
+  }
+
+  /* Import a stored JWK for SHA-256 signing (CRX3). */
+  async function keyFromJwk(jwk) {
+    var priv = await crypto.subtle.importKey(
+      'jwk', jwk, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, true, ['sign']
+    );
+    var pub = await crypto.subtle.importKey(
+      'jwk', { kty:'RSA', n:jwk.n, e:jwk.e, alg:'RS256', ext:true, key_ops:['verify'] },
+      { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, true, ['verify']
+    );
+    return await _parts(priv, pub);
+  }
+
+  /* Re-import the same JWK with SHA-1 for CRX2 signing.
+     The RSA key material (n, d, p, q…) is identical; only the hash label differs.
+     The SPKI bytes from keyFromJwk() are reusable as-is (SPKI encodes only n+e). */
+  async function sha1KeyFromJwk(jwk) {
+    return crypto.subtle.importKey(
+      'jwk', jwk, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-1' }, false, ['sign']
+    );
+  }
+
+  function storedJwk() {
+    try {
+      var s = localStorage.getItem(LS);
+      if (!s) return null;
+      var o = JSON.parse(s);
+      return (o && o.type === 'crx-signing-key' && o.jwk && o.jwk.d) ? o.jwk : null;
+    } catch (e) { return null; }
+  }
+
+  function storeJwk(jwk) {
+    try {
+      localStorage.setItem(LS, JSON.stringify({ type: 'crx-signing-key', jwk: jwk }));
+      return true;
+    } catch (e) { return false; }
+  }
+
+  function forgetJwk() { try { localStorage.removeItem(LS); } catch (e) {} }
+
+  function isValidJwk(j) { return j && j.kty === 'RSA' && j.n && j.d; }
+
+  /* ── UI ───────────────────────────────────────────────────────── */
+
+  var logEl       = document.getElementById('log');
+  var resEl       = document.getElementById('results');
+  var keynoteEl   = document.getElementById('keynote');
+  var fnameEl     = document.getElementById('fname');
+  var fileEl      = document.getElementById('zipfile');
+  var goBtn       = document.getElementById('go');
+  var exportBtn   = document.getElementById('btn-export');
+  var importBtn   = document.getElementById('btn-import');
+  var forgetBtn   = document.getElementById('btn-forget');
+  var importFileEl = document.getElementById('importfile');
+
+  var _objUrls = [];
+
+  function selectedFormat() {
+    var el = document.querySelector('input[name="fmt"]:checked');
+    return el ? el.value : '3';
+  }
+
+  function log(msg) {
+    logEl.textContent = (logEl.textContent === 'Ready.' ? '' : logEl.textContent)
+      + (logEl.textContent && logEl.textContent !== 'Ready.' ? '\n' : '') + msg;
+  }
+
+  function addDownload(bytes, filename, note) {
+    var url = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
+    _objUrls.push(url);
+    var div = document.createElement('div');
+    div.className = 'card';
+    div.innerHTML =
+      '<a class="btn" href="' + url + '" download="' + filename + '">&#8595; Download ' + filename + '</a>' +
+      '<p class="note">' + note + '</p>';
+    resEl.appendChild(div);
+  }
+
+  function refreshKeyNote() {
+    var jwk = storedJwk();
+    keynoteEl.textContent = jwk
+      ? 'Signing key saved in this browser (ID: \u2026' + (jwk.n || '').slice(0, 10) + '\u2026). ' +
+        'The same key keeps the same extension identity across repacks.'
+      : 'No key saved. One will be generated automatically on the first pack.';
+  }
+
+  /* ── pack button ──────────────────────────────────────────────── */
+
+  fileEl.addEventListener('change', function () {
+    fnameEl.textContent = fileEl.files[0] ? fileEl.files[0].name : 'No file chosen';
+  });
+
+  goBtn.addEventListener('click', async function () {
+    _objUrls.forEach(function (u) { URL.revokeObjectURL(u); });
+    _objUrls = []; resEl.innerHTML = ''; logEl.textContent = '';
+
+    var f = fileEl.files && fileEl.files[0];
+    if (!f) { log('Choose a .zip file first.'); return; }
+
+    var fmt = selectedFormat();   /* '2' or '3' */
+    goBtn.disabled = true;
+
+    try {
+      log('Reading ' + f.name + ' \u2026');
+      var zip = new Uint8Array(await new Promise(function (res, rej) {
+        var r = new FileReader();
+        r.onload = function () { res(r.result); };
+        r.onerror = function () { rej(new Error('File read failed')); };
+        r.readAsArrayBuffer(f);
+      }));
+
+      if (zip[0] !== 0x50 || zip[1] !== 0x4b)
+        throw new Error('File does not appear to be a valid ZIP (bad magic bytes).');
+
+      /* load or generate key */
+      var key;
+      var saved = storedJwk();
+      if (saved) {
+        log('Loading saved signing key \u2026');
+        key = await keyFromJwk(saved);
+      } else {
+        log('Generating RSA-2048 signing key (first time only) \u2026');
+        key = await generateKey();
+        if (!storeJwk(key.jwk)) log('  (Could not save key — download a backup below.)');
+        else log('  Key saved to browser storage.');
+      }
+
+      /* build CRX */
+      var crx, label;
+      if (fmt === '2') {
+        log('Signing and packing CRX2 (SHA-1) \u2026');
+        var sha1key = await sha1KeyFromJwk(key.jwk);
+        crx   = await buildCrx2(zip, sha1key, key.spki);
+        label = 'CRX2';
+      } else {
+        log('Signing and packing CRX3 (SHA-256) \u2026');
+        crx   = await buildCrx3(zip, key.privateKey, key.spki);
+        label = 'CRX3';
+      }
+
+      var base = f.name.replace(/\.zip$/i, '');
+      addDownload(
+        crx,
+        base + '.crx',
+        'Drag onto chrome://extensions/ with Developer Mode on to install.'
+      );
+
+      log('Done. ' + zip.length.toLocaleString() + '\u202fb zip \u2192 ' +
+          crx.length.toLocaleString() + '\u202fb ' + label + '.');
+      refreshKeyNote();
+
+    } catch (e) {
+      log('ERROR: ' + (e && e.message ? e.message : String(e)));
+    } finally {
+      goBtn.disabled = false;
+    }
+  });
+
+  /* ── key management buttons ───────────────────────────────────── */
+
+  exportBtn.addEventListener('click', function () {
+    var jwk = storedJwk();
+    if (!jwk) { alert('No key saved yet. Pack a ZIP first to generate one.'); return; }
+    var json = JSON.stringify({ type: 'crx-signing-key', jwk: jwk }, null, 2);
+    var url  = URL.createObjectURL(new Blob([json], { type: 'application/json' }));
+    var a = document.createElement('a');
+    a.href = url; a.download = 'crx-signing-key.json'; a.click();
+    setTimeout(function () { URL.revokeObjectURL(url); }, 10000);
+    log('Signing key downloaded.');
+  });
+
+  importBtn.addEventListener('click', function () { importFileEl.click(); });
+
+  importFileEl.addEventListener('change', async function () {
+    var f = importFileEl.files && importFileEl.files[0];
+    if (!f) return;
+    importFileEl.value = '';
+    try {
+      var obj = JSON.parse(await f.text());
+      var jwk = (obj.type === 'crx-signing-key' && obj.jwk) ? obj.jwk
+              : (obj.kty === 'RSA') ? obj : null;
+      if (!isValidJwk(jwk)) throw new Error('Not a valid signing key file.');
+      await keyFromJwk(jwk);   /* validate it imports cleanly */
+      var existing = storedJwk();
+      if (existing && existing.n !== jwk.n &&
+          !confirm('This replaces the signing key currently saved in this browser.\n\n' +
+                   'Extensions repacked with the new key will have a different identity.\n\nContinue?'))
+        return;
+      storeJwk(jwk);
+      log('Signing key imported and saved.');
+      refreshKeyNote();
+    } catch (e) {
+      alert('Could not import key: ' + (e && e.message ? e.message : e));
+    }
+  });
+
+  forgetBtn.addEventListener('click', function () {
+    if (!storedJwk()) { log('No key to forget.'); return; }
+    if (!confirm('Remove the signing key from this browser?\n\n' +
+                 'You will lose the same extension identity on future repacks\n' +
+                 'unless you have a backup copy.')) return;
+    forgetJwk();
+    log('Signing key removed from browser storage.');
+    refreshKeyNote();
+  });
+
+  refreshKeyNote();
+})();
+</script>
+</body>
+</html>
+
+</body></html>
