@@ -152,6 +152,126 @@
     return concat(pbVarint((fieldNum << 3) | 2), pbVarint(data.length), data);
   }
 
+  /* ── ZIP flattener ───────────────────────────────────────────── */
+  /*
+   * If every file in the ZIP lives under a single top-level folder
+   * (e.g. uBlock0.chromium/…), rebuild the ZIP with that prefix
+   * stripped so Chrome sees the extension files at the root.
+   *
+   * Returns { bytes: Uint8Array, prefix: string } when the ZIP was
+   * rewritten, or { bytes: original, prefix: null } when not needed.
+   */
+  function flattenZip(zip) {
+    var dv = new DataView(zip.buffer, zip.byteOffset, zip.byteLength);
+    function ru16(o) { return dv.getUint16(o, true); }
+    function ru32(o) { return dv.getUint32(o, true); }
+    function wu16(b, o, v) { b[o] = v & 0xff; b[o+1] = (v >>> 8) & 0xff; }
+    function wu32(b, o, v) {
+      b[o] = v & 0xff; b[o+1] = (v >>> 8) & 0xff;
+      b[o+2] = (v >>> 16) & 0xff; b[o+3] = (v >>> 24) & 0xff;
+    }
+
+    /* 1. Find End-of-Central-Directory record. */
+    var eocdOff = -1;
+    for (var i = zip.length - 22; i >= Math.max(0, zip.length - 65557); i--)
+      if (ru32(i) === 0x06054b50) { eocdOff = i; break; }
+    if (eocdOff < 0) return { bytes: zip, prefix: null };
+
+    var totalEntries = ru16(eocdOff + 10);
+    var cdOffset     = ru32(eocdOff + 16);
+
+    /* 2. Parse central directory. */
+    var entries = [], pos = cdOffset;
+    for (var i = 0; i < totalEntries; i++) {
+      if (ru32(pos) !== 0x02014b50) return { bytes: zip, prefix: null };
+      var fnLen      = ru16(pos + 28),
+          extraLen   = ru16(pos + 30),
+          commentLen = ru16(pos + 32),
+          compSize   = ru32(pos + 20),
+          flags      = ru16(pos + 8),
+          localOff   = ru32(pos + 42);
+      var nameBytes  = zip.slice(pos + 46, pos + 46 + fnLen);
+      var name       = new TextDecoder('utf-8', { fatal: false }).decode(nameBytes);
+      entries.push({ name: name, nameBytes: nameBytes, compSize: compSize,
+                     flags: flags, localOff: localOff, cdOff: pos,
+                     fnLen: fnLen, extraLen: extraLen, commentLen: commentLen });
+      pos += 46 + fnLen + extraLen + commentLen;
+    }
+
+    /* 3. Detect single top-level folder. */
+    var fileEntries = entries.filter(function(e) { return !e.name.endsWith('/'); });
+    if (!fileEntries.length) return { bytes: zip, prefix: null };
+    var slash = fileEntries[0].name.indexOf('/');
+    if (slash < 0) return { bytes: zip, prefix: null };
+    var prefix = fileEntries[0].name.slice(0, slash + 1);
+    if (!fileEntries.every(function(e) { return e.name.startsWith(prefix); }))
+      return { bytes: zip, prefix: null };
+
+    /* 4. Rebuild ZIP with stripped filenames. */
+    var parts = [], newCDs = [], curOff = 0;
+    entries.forEach(function(e) {
+      var stripped = e.name.startsWith(prefix) ? e.name.slice(prefix.length) : e.name;
+      if (stripped === '' || stripped === '/') return; /* drop root dir entry */
+      var strBytes = new TextEncoder().encode(stripped);
+
+      var lhOff      = e.localOff;
+      if (ru32(lhOff) !== 0x04034b50) return; /* skip bad LFH */
+      var lhFnLen    = ru16(lhOff + 26),
+          lhExtraLen = ru16(lhOff + 28),
+          lhFlags    = ru16(lhOff + 6),
+          compSize   = (lhFlags & 0x08) ? e.compSize : ru32(lhOff + 18),
+          dataStart  = lhOff + 30 + lhFnLen + lhExtraLen;
+
+      /* New local file header with stripped name. */
+      var newLH = new Uint8Array(30 + strBytes.length + lhExtraLen);
+      newLH.set(zip.slice(lhOff, lhOff + 30));
+      wu16(newLH, 26, strBytes.length);
+      newLH.set(strBytes, 30);
+      if (lhExtraLen)
+        newLH.set(zip.slice(lhOff + 30 + lhFnLen, lhOff + 30 + lhFnLen + lhExtraLen),
+                  30 + strBytes.length);
+
+      var entryLocalOff = curOff;
+      parts.push(newLH);                                      curOff += newLH.length;
+      parts.push(zip.slice(dataStart, dataStart + compSize)); curOff += compSize;
+
+      /* Copy data descriptor if present. */
+      if (lhFlags & 0x08) {
+        var ddOff = dataStart + compSize;
+        var ddLen = (ru32(ddOff) === 0x08074b50) ? 16 : 12;
+        parts.push(zip.slice(ddOff, ddOff + ddLen)); curOff += ddLen;
+      }
+
+      /* New central directory entry. */
+      var origCD = zip.slice(e.cdOff, e.cdOff + 46 + e.fnLen + e.extraLen + e.commentLen);
+      var newCD  = new Uint8Array(46 + strBytes.length + e.extraLen + e.commentLen);
+      newCD.set(origCD.slice(0, 46));
+      wu16(newCD, 28, strBytes.length);
+      wu32(newCD, 42, entryLocalOff);
+      newCD.set(strBytes, 46);
+      if (e.extraLen)   newCD.set(origCD.slice(46 + e.fnLen, 46 + e.fnLen + e.extraLen),
+                                  46 + strBytes.length);
+      if (e.commentLen) newCD.set(origCD.slice(46 + e.fnLen + e.extraLen),
+                                  46 + strBytes.length + e.extraLen);
+      newCDs.push(newCD);
+    });
+
+    /* 5. Assemble local entries + CD + EOCD. */
+    var cdStart   = curOff;
+    var cdSizeNew = newCDs.reduce(function(s, c) { return s + c.length; }, 0);
+    var newEOCD   = new Uint8Array(zip.slice(eocdOff));
+    wu16(newEOCD, 8,  newCDs.length); /* entries this disk */
+    wu16(newEOCD, 10, newCDs.length); /* total entries     */
+    wu32(newEOCD, 12, cdSizeNew);     /* CD size           */
+    wu32(newEOCD, 16, cdStart);       /* CD offset         */
+
+    var out = new Uint8Array(curOff + cdSizeNew + newEOCD.length), off = 0;
+    parts.forEach(function(p)  { out.set(p, off); off += p.length; });
+    newCDs.forEach(function(c) { out.set(c, off); off += c.length; });
+    out.set(newEOCD, off);
+    return { bytes: out, prefix: prefix };
+  }
+
   /* ── CRX3 builder ─────────────────────────────────────────────── */
   /*
    * Layout:  "Cr24" | u32le(3) | u32le(headerLen) | header (protobuf) | zip
@@ -325,6 +445,13 @@
       if (zip[0] !== 0x50 || zip[1] !== 0x4b)
         throw new Error('File does not appear to be a valid ZIP (bad magic bytes).');
 
+      /* flatten single-folder ZIPs (e.g. uBlock0.chromium/…) */
+      var flat = flattenZip(zip);
+      if (flat.prefix) {
+        zip = flat.bytes;
+        log('Stripped root folder “' + flat.prefix + '” — files now at ZIP root.');
+      }
+
       /* load or generate key */
       var key;
       var saved = storedJwk();
@@ -422,5 +549,4 @@
 </script>
 </body>
 </html>
-
 </body></html>
